@@ -1,0 +1,48 @@
+{
+  "name": "ghostwriter",
+  "version": "0.1.0",
+  "description": "Train a personal messaging voice LoRA on Tinker in pure TypeScript — built-in macOS iMessage adapter, generic JSONL corpus, remote SFT + reranker + ReST + LN-DPO pipeline.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "ghost": "./dist/cli.mjs"
+  },
+  "exports": {
+    ".": {
+      "import": "./dist/index.mjs",
+      "types": "./dist/index.d.mts"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "SKILL.md",
+    "AGENTS.md"
+  ],
+  "scripts": {
+    "build": "tsdown",
+    "check": "just check",
+    "fmt": "bunx oxfmt --write",
+    "fmt:check": "bunx oxfmt --check",
+    "lint": "bunx oxlint",
+    "prepublishOnly": "bun run build",
+    "test": "bun test",
+    "typecheck": "bunx tsc --noEmit"
+  },
+  "dependencies": {
+    "@clack/prompts": "^1.9.0",
+    "@huggingface/transformers": "^4.3.2",
+    "citty": "^0.2.2",
+    "ky": "^2.2.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@cloudflare/oxlint-config": "^0.2.0",
+    "@types/bun": "latest",
+    "oxfmt": "latest",
+    "oxlint": "latest",
+    "tsdown": "^0.23.7",
+    "tsrs": "^7.1.0-beta.tsrs2",
+    "typescript": "latest"
+  }
+}
