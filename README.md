@@ -33,11 +33,26 @@ On macOS, Messages stores your history in a local SQLite database (`~/Library/Me
 - Drops group chats (unless you pass `--include-groups`), tapbacks, attachment-only rows, 2FA short codes, and 1-word acknowledgements like `ok` or `lol`.
 - Replaces emails, phone numbers, meeting links, tokenized URLs, and verification codes with placeholders (`[email]`, `[phone]`, `[link]`, `[code]`) before anything leaves your Mac.
 
-The result is a plain JSONL file — one example per line — with no iMessage-specific fields. If you want to train on WhatsApp, Slack, or Discord instead, you can produce the same JSONL format directly:
+The result is a plain JSONL file — one example per line — with no iMessage-specific fields. You can train on conversational threads (iMessage, LinkedIn DMs, WhatsApp, Slack, Discord) or standalone posts (`messages: []`, such as X posts or LinkedIn posts):
 
 ```json
 {"messages":[{"role":"them","text":"hey are you free tonight?"}],"reply":"busy til 8:30\ndown for drinks after","timestamp":"2026-11-15T18:42:00.000Z"}
 ```
+
+### Training on X posts or LinkedIn (via `@usesocial/cli`)
+
+If you want to train a voice adapter on your **X posts**, **LinkedIn DMs**, or **LinkedIn posts**, install [`@usesocial/cli`](https://www.usesocial.dev/llms.txt) — it syncs your accounts into a local SQLite mirror that `ghost ingest` reads directly:
+
+```bash
+# Install @usesocial/cli (full setup & agent prompt: https://www.usesocial.dev/llms.txt)
+curl -fsSL https://usesocial.dev/install.sh | bash
+
+# Sync locally, ingest, and train
+social x sync tweets && ghost ingest x-posts --state-dir ~/.config/ghostwriter-x
+social linkedin sync messages && ghost ingest linkedin-dms --state-dir ~/.config/ghostwriter-linkedin
+```
+
+See [RECIPES.md](./RECIPES.md) for complete walkthroughs for X posts, LinkedIn DMs, LinkedIn posts, iMessage, and custom JSONL corpora.
 
 ### 2. Separate *what* you meant from *how* you said it
 
@@ -101,6 +116,9 @@ All commands store state in `~/.config/ghostwriter/` (override with `GHOSTWRITER
 | --- | --- |
 | `ghost draft [--context <text\|@file>] <intent>` | Rewrite `<intent>` in your voice (also reads context from stdin; `--fast`, `--all`, `--compare`, `--temperature`) |
 | `ghost ingest imessage` | Export and scrub `~/Library/Messages/chat.db` (`--db`, `--out`, `--since`, `--limit`, `--include-groups`, `--no-scrub`) |
+| `ghost ingest x-posts` | Export and scrub X posts from the [`@usesocial/cli`](https://www.usesocial.dev/llms.txt) local mirror (`--account`, `--db`, `--out`, `--since`, `--limit`, `--include-replies`, `--no-scrub`) |
+| `ghost ingest linkedin-dms` | Export and scrub 1:1 LinkedIn DMs from the [`@usesocial/cli`](https://www.usesocial.dev/llms.txt) local mirror (`--account`, `--db`, `--out`, `--since`, `--limit`, `--include-groups`, `--no-scrub`) |
+| `ghost ingest linkedin-posts` | Export and scrub LinkedIn posts from the [`@usesocial/cli`](https://www.usesocial.dev/llms.txt) local mirror (`--account`, `--db`, `--out`, `--since`, `--limit`, `--no-scrub`) |
 | `ghost train <corpus.jsonl>` | Run remote training (`--tier free\|paid`, `--recipe full\|fast`, `--context <file.md>`, `--resume <run-id\|latest>`, `--max-examples <N>`) |
 | `ghost eval <corpus.jsonl>` | Evaluate the active or `--model <tinker://...>` checkpoint on the held-out 12% (`--compare-base`, `--limit`) |
 | `ghost check "<text>"` | Run your corpus-calibrated `voice_gate` on any draft |
