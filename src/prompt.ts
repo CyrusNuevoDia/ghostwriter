@@ -6,13 +6,13 @@ import { scrubContactDetails } from "./scrub.ts"
 import type { ChatMessage } from "./tinker.ts"
 
 const WRITER_INSTRUCTIONS =
-  "Write as the user in their own natural texting voice. Reply with only the text they would send."
+  "Write as the user in their own natural voice. Output only the text they would send or post."
 
 const WRITER_RULES = [
-  "Match the user's cadence, brevity, casing, punctuation, and multi-line message rhythm.",
+  "Match the user's cadence, brevity, casing, punctuation, and line-break rhythm.",
   "When <intent> is provided, rewrite that rough thought into the user's natural voice while preserving its meaning and concrete details.",
   "State only facts grounded in the conversation, intent, or user context; never invent plans, links, or contact details.",
-  "Output only the reply text with no preamble, explanation, or surrounding quotes.",
+  "Output only the reply or post text with no preamble, explanation, or surrounding quotes.",
 ]
 
 type WriterSystemPayload = {
@@ -23,7 +23,7 @@ type WriterSystemPayload = {
 
 type ThreadPayload = {
   context?: string
-  conversation: Array<string>
+  conversation?: Array<string>
   intent?: string
   task?: string
   reply?: string
@@ -52,14 +52,18 @@ export const formatThread = (
   )
   const ctx = exampleContext?.trim()
   const cleanIntent = intent?.trim()
-  const payload: ThreadPayload = {
-    conversation: turns,
+  const payload: ThreadPayload = {}
+  if (turns.length > 0) {
+    payload.conversation = turns
   }
   if (ctx) {
     payload.context = scrubContactDetails(ctx)
   }
   if (cleanIntent) {
     payload.intent = scrubContactDetails(cleanIntent)
+  }
+  if (turns.length === 0 && !ctx && !cleanIntent) {
+    payload.task = "standalone post"
   }
   return llml(payload)
 }
@@ -71,13 +75,19 @@ export const buildWriterMessages = (
   const turns = input.messages.map(
     (turn) => `${turn.role === "me" ? "Me" : "Them"}: ${scrubContactDetails(turn.text)}`,
   )
+  const hasTurns = turns.length > 0
   const ctx = input.context?.trim()
   const cleanIntent = input.intent?.trim()
-  const payload: ThreadPayload = {
-    conversation: turns,
-    task: cleanIntent
+  const task = hasTurns
+    ? cleanIntent
       ? "Rewrite my intent as my next message in my voice."
-      : "Write my next message.",
+      : "Write my next message."
+    : cleanIntent
+      ? "Rewrite my intent in my voice."
+      : "Write a post in my voice."
+  const payload: ThreadPayload = { task }
+  if (hasTurns) {
+    payload.conversation = turns
   }
   if (ctx) {
     payload.context = scrubContactDetails(ctx)
@@ -102,11 +112,19 @@ export const buildCasualNegativeMessages = (input: {
   const turns = input.messages.map(
     (turn) => `${turn.role === "me" ? "Me" : "Them"}: ${scrubContactDetails(turn.text)}`,
   )
+  const hasTurns = turns.length > 0
   const ctx = input.context?.trim()
   const cleanIntent = input.intent?.trim()
-  const payload: ThreadPayload = {
-    conversation: turns,
-    task: cleanIntent ? "Express this intent as my next message." : "Write my next message.",
+  const task = hasTurns
+    ? cleanIntent
+      ? "Express this intent as my next message."
+      : "Write my next message."
+    : cleanIntent
+      ? "Express this intent as a natural post."
+      : "Write a short post."
+  const payload: ThreadPayload = { task }
+  if (hasTurns) {
+    payload.conversation = turns
   }
   if (ctx) {
     payload.context = scrubContactDetails(ctx)
@@ -117,8 +135,9 @@ export const buildCasualNegativeMessages = (input: {
   return [
     {
       content: llml({
-        instructions:
-          "Write a casual, natural text-message reply as a friendly person texting a friend. Output only the reply text.",
+        instructions: hasTurns
+          ? "Write a casual, natural text-message reply as a friendly person texting a friend. Output only the reply text."
+          : "Write a casual, natural social post as a friendly person. Output only the post text.",
       }),
       role: "system",
     },
@@ -131,7 +150,7 @@ export const buildCasualNegativeMessages = (input: {
 
 const INTENT_EXTRACTOR_SYSTEM = llml({
   instructions:
-    "Summarize the user's real reply into a short, plain, style-neutral rough thought (intent) describing what they want to communicate.",
+    "Summarize the user's real message or post into a short, plain, style-neutral rough thought (intent) describing what they want to communicate.",
   rules: [
     "Keep concrete facts, times, places, names, numbers, and yes/no decisions from the reply.",
     "Do NOT copy the user's exact phrasing, slang, casing, line breaks, or emoticons.",
@@ -147,11 +166,16 @@ export const buildIntentExtractorMessages = (
   const turns = messages.map(
     (turn) => `${turn.role === "me" ? "Me" : "Them"}: ${scrubContactDetails(turn.text)}`,
   )
+  const hasTurns = turns.length > 0
   const ctx = exampleContext?.trim()
   const payload: ThreadPayload = {
-    conversation: turns,
     reply: scrubContactDetails(reply),
-    task: "Write the plain rough intent behind this reply.",
+    task: hasTurns
+      ? "Write the plain rough intent behind this reply."
+      : "Write the plain rough intent behind this post.",
+  }
+  if (hasTurns) {
+    payload.conversation = turns
   }
   if (ctx) {
     payload.context = scrubContactDetails(ctx)

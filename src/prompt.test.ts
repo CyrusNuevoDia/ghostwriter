@@ -24,6 +24,17 @@ describe("prompt", () => {
     expect(msgsA[1]?.content).not.toContain("bob@example.com")
   })
 
+  test("buildWriterMessages omits conversation block for standalone posts", () => {
+    const msgs = buildWriterMessages({
+      context: "X post",
+      intent: "Announce open-source TypeScript voice LoRA tool on Tinker",
+      messages: [],
+    })
+    expect(msgs[1]?.content).not.toContain("<conversation")
+    expect(msgs[1]?.content).toContain("<context>X post</context>")
+    expect(msgs[1]?.content).toContain("<task>Rewrite my intent in my voice.</task>")
+  })
+
   test("parseRerankerChoice and parseLogicGateVerdict parse model outputs cleanly", () => {
     expect(parseRerankerChoice("A")).toBe("A")
     expect(parseRerankerChoice("  b\n")).toBe("B")

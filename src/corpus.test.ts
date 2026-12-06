@@ -29,6 +29,26 @@ describe("corpus", () => {
     expect(examples[1]?.context).toBe("coworker")
   })
 
+  test("parseCorpusJSONL accepts standalone post examples with empty or omitted messages", () => {
+    const raw = [
+      JSON.stringify({
+        context: "X post",
+        reply: "just shipped ghostwriter in pure ts",
+        timestamp: "2026-10-02T12:00:00.000Z",
+      }),
+      JSON.stringify({
+        messages: [],
+        reply: "second standalone post",
+      }),
+    ].join("\n")
+
+    const examples = parseCorpusJSONL(raw)
+    expect(examples.length).toBe(2)
+    expect(examples[0]?.messages).toEqual([])
+    expect(examples[0]?.context).toBe("X post")
+    expect(examples[1]?.messages).toEqual([])
+  })
+
   test("splitCorpus holds out newest 12% chronologically when timestamps exist", () => {
     const examples = Array.from({ length: 10 }, (_, i) => ({
       id: `id-${i}`,

@@ -13,7 +13,7 @@ export const CorpusExampleInputSchema = z.object({
   context: z.string().optional(),
   id: z.string().min(1).optional(),
   intent: z.string().min(1).optional(),
-  messages: z.array(TurnSchema).min(1),
+  messages: z.array(TurnSchema).default([]),
   reply: z.string().min(1),
   timestamp: z.string().min(1).optional(),
 })
@@ -217,7 +217,7 @@ export const computeStylometry = (replies: Array<string>): StylometryProfile => 
   const p90Chars = percentile(lengths, 0.9)
   const p95Chars = percentile(lengths, 0.95)
   const medianChars = percentile(lengths, 0.5)
-  const maxCharsCap = Math.max(180, Math.min(600, Math.round(p95Chars * 1.5)))
+  const maxCharsCap = Math.max(180, Math.min(3000, Math.round(p95Chars * 1.5)))
 
   return {
     avgChars: round3(totalChars / cleaned.length),

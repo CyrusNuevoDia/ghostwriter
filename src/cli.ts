@@ -18,6 +18,7 @@ import {
   evaluateActiveModel,
   exportAdapterWeights,
 } from "./serve.ts"
+import { ingestLinkedInDMs, ingestLinkedInPosts, ingestXPosts } from "./social.ts"
 import { listRunStates, readActiveModel, resolveStateDir } from "./state.ts"
 import { createTinkerClient } from "./tinker.ts"
 import type { TinkerTier } from "./tinker.ts"
@@ -126,7 +127,7 @@ const parseDraftInput = async (
   }
 
   const fallback: DraftInput = {
-    messages: [{ role: "them", text: resolvedContext ?? "(no prior message)" }],
+    messages: resolvedContext ? [{ role: "them", text: resolvedContext }] : [],
   }
   if (intentText) {
     fallback.intent = intentText
@@ -207,13 +208,214 @@ const ingestIMessageCommand = defineCommand({
   },
 })
 
+const ingestXPostsCommand = defineCommand({
+  args: {
+    ...sharedArgs,
+    account: {
+      description: "@usesocial/cli account selector (e.g. @username)",
+      type: "string",
+    },
+    db: {
+      description: "Override path to @usesocial/cli X SQLite mirror",
+      type: "string",
+    },
+    "include-replies": {
+      default: false,
+      description: "Include replies in addition to original posts",
+      type: "boolean",
+    },
+    limit: { description: "Keep only the N most recent posts", type: "string" },
+    "no-scrub": { default: false, description: "Disable PII scrubbing", type: "boolean" },
+    out: { description: "Output JSONL path", type: "string" },
+    since: { description: "Only export posts on or after YYYY-MM-DD", type: "string" },
+  },
+  meta: {
+    description: "Export and PII-scrub X posts from the @usesocial/cli local SQLite mirror",
+    name: "x-posts",
+  },
+  async run({ args }) {
+    const stateDir = resolveStateDir(args["state-dir"])
+    const outPath = args.out ?? join(stateDir, "x-posts.jsonl")
+    const since = args.since ? new Date(args.since) : undefined
+    if (since && Number.isNaN(since.getTime())) {
+      throw new Error(`Invalid --since date: "${args.since}"`)
+    }
+
+    const interactive = isInteractive(args.json)
+    const spin = interactive ? clack.spinner() : undefined
+    spin?.start("Reading and scrubbing X posts from @usesocial/cli mirror...")
+
+    try {
+      const result = await ingestXPosts({
+        account: args.account,
+        dbPath: args.db,
+        includeReplies: args["include-replies"],
+        limit: parsePositiveInt(args.limit, "--limit"),
+        scrub: !args["no-scrub"],
+        since,
+      })
+
+      await writeCorpusJSONL(outPath, result.examples)
+      spin?.stop(`Exported ${result.stats.examplesExported} X posts to ${outPath}`)
+
+      const payload = { outPath, stats: result.stats }
+      console.log(
+        formatOutput(payload, args.json, () =>
+          [
+            ...(interactive
+              ? []
+              : [`Exported ${result.stats.examplesExported} X posts to ${outPath}`]),
+            `  Rows scanned: ${result.stats.rowsScanned} (dropped ${result.stats.droppedReposts} reposts, ${result.stats.droppedReplies} replies, ${result.stats.droppedEmptyOrShort} empty/short)`,
+            `  Stylometry: avg ${result.stats.stylometry.avgChars} chars (median ${result.stats.stylometry.medianChars}, p95 ${result.stats.stylometry.p95Chars}), multiline ${(result.stats.stylometry.multilineRate * 100).toFixed(0)}%, lowercase-start ${(result.stats.stylometry.lowercaseStartRate * 100).toFixed(0)}%`,
+          ].join("\n"),
+        ),
+      )
+    } catch (error) {
+      spin?.stop("Failed to ingest X posts")
+      throw error
+    }
+  },
+})
+
+const ingestLinkedInDMsCommand = defineCommand({
+  args: {
+    ...sharedArgs,
+    account: {
+      description: "@usesocial/cli account selector (e.g. @username)",
+      type: "string",
+    },
+    db: {
+      description: "Override path to @usesocial/cli LinkedIn SQLite mirror",
+      type: "string",
+    },
+    "include-groups": { default: false, description: "Include group chats", type: "boolean" },
+    limit: { description: "Keep only the N most recent examples", type: "string" },
+    "no-scrub": { default: false, description: "Disable PII scrubbing", type: "boolean" },
+    out: { description: "Output JSONL path", type: "string" },
+    since: { description: "Only export replies on or after YYYY-MM-DD", type: "string" },
+  },
+  meta: {
+    description: "Export and PII-scrub LinkedIn DMs from the @usesocial/cli local SQLite mirror",
+    name: "linkedin-dms",
+  },
+  async run({ args }) {
+    const stateDir = resolveStateDir(args["state-dir"])
+    const outPath = args.out ?? join(stateDir, "linkedin-dms.jsonl")
+    const since = args.since ? new Date(args.since) : undefined
+    if (since && Number.isNaN(since.getTime())) {
+      throw new Error(`Invalid --since date: "${args.since}"`)
+    }
+
+    const interactive = isInteractive(args.json)
+    const spin = interactive ? clack.spinner() : undefined
+    spin?.start("Reading and scrubbing LinkedIn DMs from @usesocial/cli mirror...")
+
+    try {
+      const result = await ingestLinkedInDMs({
+        account: args.account,
+        dbPath: args.db,
+        includeGroups: args["include-groups"],
+        limit: parsePositiveInt(args.limit, "--limit"),
+        scrub: !args["no-scrub"],
+        since,
+      })
+
+      await writeCorpusJSONL(outPath, result.examples)
+      spin?.stop(`Exported ${result.stats.examplesExported} LinkedIn DM examples to ${outPath}`)
+
+      const payload = { outPath, stats: result.stats }
+      console.log(
+        formatOutput(payload, args.json, () =>
+          [
+            ...(interactive
+              ? []
+              : [`Exported ${result.stats.examplesExported} LinkedIn DM examples to ${outPath}`]),
+            `  Chats scanned: ${result.stats.chatsScanned} (skipped ${result.stats.chatsSkippedGroup} group)`,
+            `  Dropped: ${result.stats.droppedFiltered} deleted/empty/event, ${result.stats.droppedTrivial} trivial acks`,
+            `  Stylometry: avg ${result.stats.stylometry.avgChars} chars (median ${result.stats.stylometry.medianChars}, p95 ${result.stats.stylometry.p95Chars}), multiline ${(result.stats.stylometry.multilineRate * 100).toFixed(0)}%, lowercase-start ${(result.stats.stylometry.lowercaseStartRate * 100).toFixed(0)}%`,
+          ].join("\n"),
+        ),
+      )
+    } catch (error) {
+      spin?.stop("Failed to ingest LinkedIn DMs")
+      throw error
+    }
+  },
+})
+
+const ingestLinkedInPostsCommand = defineCommand({
+  args: {
+    ...sharedArgs,
+    account: {
+      description: "@usesocial/cli account selector (e.g. @username)",
+      type: "string",
+    },
+    db: {
+      description: "Override path to @usesocial/cli LinkedIn SQLite mirror",
+      type: "string",
+    },
+    limit: { description: "Keep only the N most recent posts", type: "string" },
+    "no-scrub": { default: false, description: "Disable PII scrubbing", type: "boolean" },
+    out: { description: "Output JSONL path", type: "string" },
+    since: { description: "Only export posts on or after YYYY-MM-DD", type: "string" },
+  },
+  meta: {
+    description: "Export and PII-scrub LinkedIn posts from the @usesocial/cli local SQLite mirror",
+    name: "linkedin-posts",
+  },
+  async run({ args }) {
+    const stateDir = resolveStateDir(args["state-dir"])
+    const outPath = args.out ?? join(stateDir, "linkedin-posts.jsonl")
+    const since = args.since ? new Date(args.since) : undefined
+    if (since && Number.isNaN(since.getTime())) {
+      throw new Error(`Invalid --since date: "${args.since}"`)
+    }
+
+    const interactive = isInteractive(args.json)
+    const spin = interactive ? clack.spinner() : undefined
+    spin?.start("Reading and scrubbing LinkedIn posts from @usesocial/cli mirror...")
+
+    try {
+      const result = await ingestLinkedInPosts({
+        account: args.account,
+        dbPath: args.db,
+        limit: parsePositiveInt(args.limit, "--limit"),
+        scrub: !args["no-scrub"],
+        since,
+      })
+
+      await writeCorpusJSONL(outPath, result.examples)
+      spin?.stop(`Exported ${result.stats.examplesExported} LinkedIn posts to ${outPath}`)
+
+      const payload = { outPath, stats: result.stats }
+      console.log(
+        formatOutput(payload, args.json, () =>
+          [
+            ...(interactive
+              ? []
+              : [`Exported ${result.stats.examplesExported} LinkedIn posts to ${outPath}`]),
+            `  Rows scanned: ${result.stats.rowsScanned} (dropped ${result.stats.droppedReposts} reposts, ${result.stats.droppedEmptyOrShort} empty/short)`,
+            `  Stylometry: avg ${result.stats.stylometry.avgChars} chars (median ${result.stats.stylometry.medianChars}, p95 ${result.stats.stylometry.p95Chars}), multiline ${(result.stats.stylometry.multilineRate * 100).toFixed(0)}%, lowercase-start ${(result.stats.stylometry.lowercaseStartRate * 100).toFixed(0)}%`,
+          ].join("\n"),
+        ),
+      )
+    } catch (error) {
+      spin?.stop("Failed to ingest LinkedIn posts")
+      throw error
+    }
+  },
+})
+
 const ingestCommand = defineCommand({
   meta: {
-    description: "Ingest messages from a local source into canonical JSONL",
+    description: "Ingest messages or posts from a local source into canonical JSONL",
     name: "ingest",
   },
   subCommands: {
     imessage: ingestIMessageCommand,
+    "linkedin-dms": ingestLinkedInDMsCommand,
+    "linkedin-posts": ingestLinkedInPostsCommand,
+    "x-posts": ingestXPostsCommand,
   },
 })
 
