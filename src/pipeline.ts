@@ -2,6 +2,7 @@ import { computeStylometry, hashCorpus, readCorpusJSONL, splitCorpus } from "./c
 import type { CorpusExample, StylometryProfile } from "./corpus.ts"
 import { computeLNDPOBatch, DEFAULT_DPO_CONFIG, linearDecayLR } from "./dpo.ts"
 import type { DPOPairLogprobs } from "./dpo.ts"
+import { readStoredDPOPairs } from "./feedback.ts"
 import {
   buildCasualNegativeMessages,
   buildIntentExtractorMessages,
@@ -45,6 +46,7 @@ import type {
 } from "./tinker.ts"
 import { cleanDecodedReply } from "./tokenizer.ts"
 import type { Tokenizer } from "./tokenizer.ts"
+import { evaluateStylometryAuthorship } from "./stylometry-classifier.ts"
 import { echoCheck, voiceGate } from "./voice-gate.ts"
 
 const DEFAULT_LORA: LoraConfig = {
@@ -443,12 +445,20 @@ export const evaluateCheckpointOnHoldout = async (input: {
     .map((r) => r.rerankerScore)
     .filter((s): s is number => typeof s === "number")
 
+  const stylometryReport = evaluateStylometryAuthorship(
+    rows.map((r) => r.reply),
+    rows.map((r) => r.draft),
+  )
+
   const metrics: CandidateMetrics = {
     avgChars: draftStylometry.avgChars,
     meanNLL: totalTokens > 0 ? round4(totalNLL / totalTokens) : 0,
     multilineRate: draftStylometry.multilineRate,
     sampleCount: rows.length,
     voiceGatePassRate: round4(voiceGatePassRate),
+  }
+  if (stylometryReport.folds > 0) {
+    metrics.stylometryAUC = stylometryReport.rocAUC
   }
   if (rerankerScores.length > 0) {
     metrics.rerankerWinRate = round4(
@@ -486,6 +496,19 @@ export const selectGatekeeperWinner = (
     }
     if (challenger.voiceGatePassRate + 0.03 < incumbent.voiceGatePassRate) {
       return false
+    }
+    if (
+      challenger.stylometryAUC !== undefined &&
+      incumbent.stylometryAUC !== undefined &&
+      challenger.stylometryAUC > incumbent.stylometryAUC + 0.05
+    ) {
+      return false
+    }
+    if (
+      challenger.blindDistinguishability !== undefined &&
+      incumbent.blindDistinguishability !== undefined
+    ) {
+      return challenger.blindDistinguishability <= incumbent.blindDistinguishability + 0.01
     }
     if (challenger.rerankerWinRate !== undefined && incumbent.rerankerWinRate !== undefined) {
       return challenger.rerankerWinRate >= incumbent.rerankerWinRate - 0.01
@@ -973,7 +996,29 @@ export const runTrainingPipeline = async (
     // Stage 4: Gentle 1-epoch Length-Normalized DPO (v3) in pure TypeScript
     if (runFullStages && !run.completedStages.includes("v3_dpo")) {
       const restArtifact = await loadRunArtifact<ReSTArtifact>(stateDir, run.runId, "rest.json")
-      const dpoPairs = restArtifact.dpoPairs
+      const feedbackPairs = await readStoredDPOPairs(stateDir)
+      const realDPOPairs: Array<DPOPairRecord> = feedbackPairs.map((pair) => {
+        const rec: DPOPairRecord = {
+          chosen: pair.chosen,
+          exampleId: pair.id,
+          messages: pair.messages,
+          rejected: pair.rejected,
+        }
+        if (pair.context) {
+          rec.context = pair.context
+        }
+        if (pair.intent) {
+          rec.intent = pair.intent
+        }
+        return rec
+      })
+      // Upweight real human-pick/edit DPO pairs 2x alongside synthetic ReST pairs.
+      const dpoPairs = [...realDPOPairs, ...realDPOPairs, ...restArtifact.dpoPairs]
+      if (realDPOPairs.length > 0) {
+        log(
+          `[v3_dpo] Merging ${realDPOPairs.length} real feedback DPO pair(s) (2x weight) with ${restArtifact.dpoPairs.length} synthetic pair(s).`,
+        )
+      }
 
       if (dpoPairs.length >= 8 && run.v2StatePath && run.v2SamplerPath) {
         log(
@@ -1181,7 +1226,7 @@ export const runTrainingPipeline = async (
         run.metricsByCandidate[label] = evaluated.metrics
         evalDump[label] = evaluated
         log(
-          `[gatekeeper] ${label}: NLL=${evaluated.metrics.meanNLL.toFixed(3)}, gate=${(evaluated.metrics.voiceGatePassRate * 100).toFixed(1)}%, avgChars=${evaluated.metrics.avgChars}${evaluated.metrics.rerankerWinRate !== undefined ? `, reranker=${(evaluated.metrics.rerankerWinRate * 100).toFixed(1)}%` : ""}`,
+          `[gatekeeper] ${label}: NLL=${evaluated.metrics.meanNLL.toFixed(3)}, gate=${(evaluated.metrics.voiceGatePassRate * 100).toFixed(1)}%, avgChars=${evaluated.metrics.avgChars}${evaluated.metrics.stylometryAUC !== undefined ? `, stylometryAUC=${evaluated.metrics.stylometryAUC.toFixed(3)}` : ""}${evaluated.metrics.rerankerWinRate !== undefined ? `, reranker=${(evaluated.metrics.rerankerWinRate * 100).toFixed(1)}%` : ""}`,
         )
       }
 

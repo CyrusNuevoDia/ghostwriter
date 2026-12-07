@@ -14,10 +14,12 @@ export const resolveStateDir = (override?: string): string =>
 
 export const CandidateMetricsSchema = z.object({
   avgChars: z.number(),
+  blindDistinguishability: z.number().optional(),
   meanNLL: z.number(),
   multilineRate: z.number(),
   rerankerWinRate: z.number().optional(),
   sampleCount: z.number(),
+  stylometryAUC: z.number().optional(),
   voiceGatePassRate: z.number(),
 })
 

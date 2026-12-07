@@ -1,15 +1,33 @@
 import { readFile } from "node:fs/promises"
 import { join } from "node:path"
 
-import { cancel, confirm, intro, isCancel, log, outro, spinner, text } from "@clack/prompts"
+import { cancel, confirm, intro, isCancel, log, outro, select, spinner, text } from "@clack/prompts"
 import { defineCommand, runCommand, runMain } from "citty"
 import { z } from "zod"
 
-const clack = { cancel, confirm, intro, isCancel, log, outro, spinner, text }
+const clack = { cancel, confirm, intro, isCancel, log, outro, select, spinner, text }
 
-import { TurnSchema, writeCorpusJSONL } from "./corpus.ts"
-import type { Turn } from "./corpus.ts"
+import { readCorpusJSONL, TurnSchema, writeCorpusJSONL } from "./corpus.ts"
+import type { CorpusExample, Turn } from "./corpus.ts"
+import {
+  buildContaminationSet,
+  filterContaminatedExamples,
+  readDraftLogs,
+  readFeedbackLogs,
+  readStoredDPOPairs,
+  reconcileDraftsWithSent,
+  recordDraftFeedback,
+  summarizeFeedbackTelemetry,
+} from "./feedback.ts"
+import type { FeedbackSource, ReconcileResult } from "./feedback.ts"
 import { ingestIMessage } from "./imessage.ts"
+import {
+  appendRubricRules,
+  createJudgeCompleter,
+  distillRubricFromFeedback,
+  readRubric,
+} from "./judge.ts"
+import type { JudgeProvider } from "./judge.ts"
 import { runTrainingPipeline } from "./pipeline.ts"
 import type { TrainRecipe } from "./pipeline.ts"
 import {
@@ -135,6 +153,66 @@ const parseDraftInput = async (
   return fallback
 }
 
+const parseNonNegativeInt = (raw: string | undefined, name: string): number | undefined => {
+  if (raw === undefined || raw === "") {
+    return undefined
+  }
+  const n = Number.parseInt(raw, 10)
+  if (!Number.isFinite(n) || n < 0) {
+    throw new Error(`Invalid ${name}: expected non-negative integer, got "${raw}"`)
+  }
+  return n
+}
+
+const parseRankingFlag = (raw: string | undefined): Array<number> | undefined => {
+  if (raw === undefined || raw.trim() === "") {
+    return undefined
+  }
+  return raw.split(",").map((part) => {
+    const n = Number.parseInt(part.trim(), 10)
+    if (!Number.isFinite(n) || n < 0) {
+      throw new Error(`Invalid --ranking entry "${part}": expected comma-separated 0-based indices`)
+    }
+    return n
+  })
+}
+
+const parseJudgeProvider = (raw: string | undefined): JudgeProvider | undefined => {
+  if (!raw) {
+    return undefined
+  }
+  if (raw === "auto" || raw === "gemini-api" || raw === "ant" || raw === "openai") {
+    return raw
+  }
+  throw new Error(`Invalid --judge "${raw}". Expected auto | gemini-api | ant | openai.`)
+}
+
+const reconcileAndQuarantine = async (
+  stateDir: string,
+  examples: Array<CorpusExample>,
+  quarantine: boolean,
+): Promise<{
+  examples: Array<CorpusExample>
+  quarantinedCount: number
+  reconciled: ReconcileResult
+}> => {
+  const reconciled = await reconcileDraftsWithSent(stateDir, examples)
+  if (!quarantine) {
+    return { examples, quarantinedCount: 0, reconciled }
+  }
+  const [drafts, feedback] = await Promise.all([
+    readDraftLogs(stateDir),
+    readFeedbackLogs(stateDir),
+  ])
+  const contaminated = buildContaminationSet(drafts, feedback)
+  const filtered = filterContaminatedExamples(examples, contaminated)
+  return {
+    examples: filtered.clean,
+    quarantinedCount: filtered.quarantined.length,
+    reconciled,
+  }
+}
+
 const formatOutput = (data: unknown, asJSON: boolean, human: () => string): string =>
   asJSON ? JSON.stringify(data, null, 2) : human()
 
@@ -156,6 +234,11 @@ const ingestIMessageCommand = defineCommand({
     db: { description: "Path to chat.db (default: ~/Library/Messages/chat.db)", type: "string" },
     "include-groups": { default: false, description: "Include group chats", type: "boolean" },
     limit: { description: "Keep only the N most recent examples", type: "string" },
+    "no-quarantine": {
+      default: false,
+      description: "Do not quarantine unedited AI drafts from SFT export",
+      type: "boolean",
+    },
     "no-scrub": { default: false, description: "Disable PII scrubbing", type: "boolean" },
     out: { description: "Output JSONL path", type: "string" },
     since: { description: "Only export replies on or after YYYY-MM-DD", type: "string" },
@@ -185,18 +268,27 @@ const ingestIMessageCommand = defineCommand({
         since,
       })
 
-      await writeCorpusJSONL(outPath, result.examples)
-      spin?.stop(`Exported ${result.stats.examplesExported} examples to ${outPath}`)
+      const guard = await reconcileAndQuarantine(stateDir, result.examples, !args["no-quarantine"])
+      await writeCorpusJSONL(outPath, guard.examples)
+      spin?.stop(`Exported ${guard.examples.length} examples to ${outPath}`)
 
-      const payload = { outPath, stats: result.stats }
+      const payload = {
+        outPath,
+        quarantinedCount: guard.quarantinedCount,
+        reconciled: guard.reconciled,
+        stats: result.stats,
+      }
       console.log(
         formatOutput(payload, args.json, () =>
           [
-            ...(interactive
-              ? []
-              : [`Exported ${result.stats.examplesExported} examples to ${outPath}`]),
+            ...(interactive ? [] : [`Exported ${guard.examples.length} examples to ${outPath}`]),
             `  Chats scanned: ${result.stats.chatsScanned} (skipped ${result.stats.chatsSkippedGroup} group, ${result.stats.chatsSkippedAutomated} short-code)`,
             `  Dropped: ${result.stats.droppedTapbacks} tapbacks, ${result.stats.droppedEmpty} empty, ${result.stats.droppedAutomated} automated, ${result.stats.droppedTrivial} trivial acks`,
+            ...(guard.quarantinedCount > 0 || guard.reconciled.matchedCount > 0
+              ? [
+                  `  Closed loop: matched ${guard.reconciled.matchedCount} past draft(s) (${guard.reconciled.dpoPairsAdded} DPO pairs, ${guard.reconciled.goldAdded} gold), quarantined ${guard.quarantinedCount} unedited AI send(s)`,
+                ]
+              : []),
             `  Stylometry: avg ${result.stats.stylometry.avgChars} chars (median ${result.stats.stylometry.medianChars}, p95 ${result.stats.stylometry.p95Chars}), multiline ${(result.stats.stylometry.multilineRate * 100).toFixed(0)}%, lowercase-start ${(result.stats.stylometry.lowercaseStartRate * 100).toFixed(0)}%`,
           ].join("\n"),
         ),
@@ -225,6 +317,11 @@ const ingestXPostsCommand = defineCommand({
       type: "boolean",
     },
     limit: { description: "Keep only the N most recent posts", type: "string" },
+    "no-quarantine": {
+      default: false,
+      description: "Do not quarantine unedited AI drafts from SFT export",
+      type: "boolean",
+    },
     "no-scrub": { default: false, description: "Disable PII scrubbing", type: "boolean" },
     out: { description: "Output JSONL path", type: "string" },
     since: { description: "Only export posts on or after YYYY-MM-DD", type: "string" },
@@ -255,17 +352,26 @@ const ingestXPostsCommand = defineCommand({
         since,
       })
 
-      await writeCorpusJSONL(outPath, result.examples)
-      spin?.stop(`Exported ${result.stats.examplesExported} X posts to ${outPath}`)
+      const guard = await reconcileAndQuarantine(stateDir, result.examples, !args["no-quarantine"])
+      await writeCorpusJSONL(outPath, guard.examples)
+      spin?.stop(`Exported ${guard.examples.length} X posts to ${outPath}`)
 
-      const payload = { outPath, stats: result.stats }
+      const payload = {
+        outPath,
+        quarantinedCount: guard.quarantinedCount,
+        reconciled: guard.reconciled,
+        stats: result.stats,
+      }
       console.log(
         formatOutput(payload, args.json, () =>
           [
-            ...(interactive
-              ? []
-              : [`Exported ${result.stats.examplesExported} X posts to ${outPath}`]),
+            ...(interactive ? [] : [`Exported ${guard.examples.length} X posts to ${outPath}`]),
             `  Rows scanned: ${result.stats.rowsScanned} (dropped ${result.stats.droppedReposts} reposts, ${result.stats.droppedReplies} replies, ${result.stats.droppedEmptyOrShort} empty/short)`,
+            ...(guard.quarantinedCount > 0 || guard.reconciled.matchedCount > 0
+              ? [
+                  `  Closed loop: matched ${guard.reconciled.matchedCount} past draft(s) (${guard.reconciled.dpoPairsAdded} DPO pairs, ${guard.reconciled.goldAdded} gold), quarantined ${guard.quarantinedCount} unedited AI send(s)`,
+                ]
+              : []),
             `  Stylometry: avg ${result.stats.stylometry.avgChars} chars (median ${result.stats.stylometry.medianChars}, p95 ${result.stats.stylometry.p95Chars}), multiline ${(result.stats.stylometry.multilineRate * 100).toFixed(0)}%, lowercase-start ${(result.stats.stylometry.lowercaseStartRate * 100).toFixed(0)}%`,
           ].join("\n"),
         ),
@@ -290,6 +396,11 @@ const ingestLinkedInDMsCommand = defineCommand({
     },
     "include-groups": { default: false, description: "Include group chats", type: "boolean" },
     limit: { description: "Keep only the N most recent examples", type: "string" },
+    "no-quarantine": {
+      default: false,
+      description: "Do not quarantine unedited AI drafts from SFT export",
+      type: "boolean",
+    },
     "no-scrub": { default: false, description: "Disable PII scrubbing", type: "boolean" },
     out: { description: "Output JSONL path", type: "string" },
     since: { description: "Only export replies on or after YYYY-MM-DD", type: "string" },
@@ -320,18 +431,29 @@ const ingestLinkedInDMsCommand = defineCommand({
         since,
       })
 
-      await writeCorpusJSONL(outPath, result.examples)
-      spin?.stop(`Exported ${result.stats.examplesExported} LinkedIn DM examples to ${outPath}`)
+      const guard = await reconcileAndQuarantine(stateDir, result.examples, !args["no-quarantine"])
+      await writeCorpusJSONL(outPath, guard.examples)
+      spin?.stop(`Exported ${guard.examples.length} LinkedIn DM examples to ${outPath}`)
 
-      const payload = { outPath, stats: result.stats }
+      const payload = {
+        outPath,
+        quarantinedCount: guard.quarantinedCount,
+        reconciled: guard.reconciled,
+        stats: result.stats,
+      }
       console.log(
         formatOutput(payload, args.json, () =>
           [
             ...(interactive
               ? []
-              : [`Exported ${result.stats.examplesExported} LinkedIn DM examples to ${outPath}`]),
+              : [`Exported ${guard.examples.length} LinkedIn DM examples to ${outPath}`]),
             `  Chats scanned: ${result.stats.chatsScanned} (skipped ${result.stats.chatsSkippedGroup} group)`,
             `  Dropped: ${result.stats.droppedFiltered} deleted/empty/event, ${result.stats.droppedTrivial} trivial acks`,
+            ...(guard.quarantinedCount > 0 || guard.reconciled.matchedCount > 0
+              ? [
+                  `  Closed loop: matched ${guard.reconciled.matchedCount} past draft(s) (${guard.reconciled.dpoPairsAdded} DPO pairs, ${guard.reconciled.goldAdded} gold), quarantined ${guard.quarantinedCount} unedited AI send(s)`,
+                ]
+              : []),
             `  Stylometry: avg ${result.stats.stylometry.avgChars} chars (median ${result.stats.stylometry.medianChars}, p95 ${result.stats.stylometry.p95Chars}), multiline ${(result.stats.stylometry.multilineRate * 100).toFixed(0)}%, lowercase-start ${(result.stats.stylometry.lowercaseStartRate * 100).toFixed(0)}%`,
           ].join("\n"),
         ),
@@ -355,6 +477,11 @@ const ingestLinkedInPostsCommand = defineCommand({
       type: "string",
     },
     limit: { description: "Keep only the N most recent posts", type: "string" },
+    "no-quarantine": {
+      default: false,
+      description: "Do not quarantine unedited AI drafts from SFT export",
+      type: "boolean",
+    },
     "no-scrub": { default: false, description: "Disable PII scrubbing", type: "boolean" },
     out: { description: "Output JSONL path", type: "string" },
     since: { description: "Only export posts on or after YYYY-MM-DD", type: "string" },
@@ -384,17 +511,28 @@ const ingestLinkedInPostsCommand = defineCommand({
         since,
       })
 
-      await writeCorpusJSONL(outPath, result.examples)
-      spin?.stop(`Exported ${result.stats.examplesExported} LinkedIn posts to ${outPath}`)
+      const guard = await reconcileAndQuarantine(stateDir, result.examples, !args["no-quarantine"])
+      await writeCorpusJSONL(outPath, guard.examples)
+      spin?.stop(`Exported ${guard.examples.length} LinkedIn posts to ${outPath}`)
 
-      const payload = { outPath, stats: result.stats }
+      const payload = {
+        outPath,
+        quarantinedCount: guard.quarantinedCount,
+        reconciled: guard.reconciled,
+        stats: result.stats,
+      }
       console.log(
         formatOutput(payload, args.json, () =>
           [
             ...(interactive
               ? []
-              : [`Exported ${result.stats.examplesExported} LinkedIn posts to ${outPath}`]),
+              : [`Exported ${guard.examples.length} LinkedIn posts to ${outPath}`]),
             `  Rows scanned: ${result.stats.rowsScanned} (dropped ${result.stats.droppedReposts} reposts, ${result.stats.droppedEmptyOrShort} empty/short)`,
+            ...(guard.quarantinedCount > 0 || guard.reconciled.matchedCount > 0
+              ? [
+                  `  Closed loop: matched ${guard.reconciled.matchedCount} past draft(s) (${guard.reconciled.dpoPairsAdded} DPO pairs, ${guard.reconciled.goldAdded} gold), quarantined ${guard.quarantinedCount} unedited AI send(s)`,
+                ]
+              : []),
             `  Stylometry: avg ${result.stats.stylometry.avgChars} chars (median ${result.stats.stylometry.medianChars}, p95 ${result.stats.stylometry.p95Chars}), multiline ${(result.stats.stylometry.multilineRate * 100).toFixed(0)}%, lowercase-start ${(result.stats.stylometry.lowercaseStartRate * 100).toFixed(0)}%`,
           ].join("\n"),
         ),
@@ -557,7 +695,11 @@ const trainCommand = defineCommand({
 const draftCommand = defineCommand({
   args: {
     ...sharedArgs,
-    all: { default: false, description: "Show all ranked candidates", type: "boolean" },
+    all: {
+      default: false,
+      description: "Show all ranked candidates with 0-based indices",
+      type: "boolean",
+    },
     compare: { default: false, description: "Compare against base model", type: "boolean" },
     context: {
       alias: "c",
@@ -573,6 +715,20 @@ const draftCommand = defineCommand({
       description: "Rough thought / chain-of-thought reply to rewrite in your voice",
       required: false,
       type: "positional",
+    },
+    n: {
+      description: "Number of candidates to generate (default: 4 in tournament, 1 in fast)",
+      type: "string",
+    },
+    "no-log": {
+      default: false,
+      description: "Do not log this draft to drafts.jsonl",
+      type: "boolean",
+    },
+    pick: {
+      default: false,
+      description: "Interactively pick/edit a candidate and record DPO feedback (TTY only)",
+      type: "boolean",
     },
     temperature: { description: "Sampling temperature (default: 0.72)", type: "string" },
   },
@@ -622,6 +778,8 @@ const draftCommand = defineCommand({
       ? await loadTokenizer({ cacheDir: join(stateDir, "cache") })
       : undefined
 
+    const requestedN = parsePositiveInt(args.n, "--n") ?? (args.pick ? 3 : undefined)
+
     const result = await draftReply({
       active,
       client,
@@ -629,10 +787,54 @@ const draftCommand = defineCommand({
       exampleContext: input.context,
       fast: args.fast,
       intent: input.intent,
+      logDraft: !args["no-log"],
       messages: input.messages,
+      n: requestedN,
+      stateDir,
       temperature: parseNumber(args.temperature, "--temperature"),
       tokenizer,
     })
+
+    if (args.pick && isInteractive(args.json) && result.draftId && result.candidates.length > 0) {
+      const picked = await clack.select({
+        message: "Pick the closest candidate to your voice:",
+        options: result.candidates.map((c) => ({
+          hint: c.voiceGateOk ? "gate=ok" : `gate=fail(${c.violations.join(",")})`,
+          label: `[${c.index}] ${c.text.replaceAll(/\s+/g, " ").slice(0, 90)}`,
+          value: c.index,
+        })),
+      })
+      if (clack.isCancel(picked)) {
+        clack.cancel("Skipped feedback")
+        return
+      }
+      const chosenCandidate = result.candidates[picked]
+      const edited = await clack.text({
+        initialValue: chosenCandidate?.text ?? "",
+        message: "Final text to send (press Enter to keep as-is):",
+      })
+      if (clack.isCancel(edited)) {
+        clack.cancel("Skipped feedback")
+        return
+      }
+      const noteAnswer = await clack.text({
+        message: "Optional note on what you changed (blank to skip):",
+      })
+      const note = !clack.isCancel(noteAnswer) && noteAnswer.trim() ? noteAnswer.trim() : undefined
+
+      const recorded = await recordDraftFeedback(stateDir, {
+        chosenIndex: picked,
+        draftId: result.draftId,
+        finalText: edited.trim() || undefined,
+        note,
+        source: "interactive",
+      })
+      clack.log.success(
+        `Saved feedback for ${result.draftId} (+${recorded.dpoPairsAdded} DPO pair(s)${recorded.goldAdded ? ", +1 gold" : ""})`,
+      )
+      console.log(edited.trim() || chosenCandidate?.text || "")
+      return
+    }
 
     console.log(
       formatOutput(result, args.json, () => {
@@ -641,14 +843,19 @@ const draftCommand = defineCommand({
         }
         const lines: Array<string> = []
         if (args.all) {
-          for (const [idx, c] of result.candidates.entries()) {
+          for (const c of result.candidates) {
             const meta = [
               c.winRate !== undefined ? `win=${(c.winRate * 100).toFixed(0)}%` : undefined,
               c.voiceGateOk ? "gate=ok" : `gate=fail(${c.violations.join(",")})`,
             ]
               .filter(Boolean)
               .join(" ")
-            lines.push(`[${idx + 1}] (${meta})\n${c.text}`)
+            lines.push(`[${c.index}] (${meta})\n${c.text}`)
+          }
+          if (result.draftId) {
+            lines.push(
+              `draftId: ${result.draftId} (rank later with \`ghost feedback ${result.draftId} --ranking 0,1,...\`)`,
+            )
           }
         } else {
           lines.push(`[ghost]\n${result.winner.text}`)
@@ -662,6 +869,329 @@ const draftCommand = defineCommand({
   },
 })
 
+const StdinFeedbackItemSchema = z.object({
+  chosenIndex: z.number().int().nonnegative().optional(),
+  draftId: z.string().min(1),
+  finalText: z.string().optional(),
+  note: z.string().optional(),
+  ranking: z.array(z.number().int().nonnegative()).optional(),
+  source: z.enum(["interactive", "agent", "passive"]).optional(),
+})
+
+const feedbackReconcileCommand = defineCommand({
+  args: {
+    ...sharedArgs,
+    corpus: {
+      description:
+        "Path to canonical JSONL corpus of sent messages (default: <stateDir>/imessage.jsonl)",
+      required: false,
+      type: "positional",
+    },
+    "max-hours": {
+      description: "Match window after draft creation in hours (default: 6)",
+      type: "string",
+    },
+  },
+  meta: {
+    description:
+      "Passively match logged drafts against sent messages to harvest DPO pairs and edit metrics",
+    name: "reconcile",
+  },
+  async run({ args }) {
+    const stateDir = resolveStateDir(args["state-dir"])
+    const corpusPath = args.corpus ?? join(stateDir, "imessage.jsonl")
+    const examples = await readCorpusJSONL(corpusPath)
+    const maxHours = parseNumber(args["max-hours"], "--max-hours")
+    const result = await reconcileDraftsWithSent(
+      stateDir,
+      examples,
+      maxHours !== undefined ? { maxWindowMs: maxHours * 3600 * 1000 } : undefined,
+    )
+
+    console.log(
+      formatOutput(result, args.json, () =>
+        [
+          `Reconciled against ${corpusPath} (${examples.length} sent examples):`,
+          `  Matched drafts: ${result.matchedCount} (${result.uneditedCount} unedited, ${result.editedCount} edited)`,
+          `  Harvested: +${result.dpoPairsAdded} DPO pair(s), +${result.goldAdded} gold example(s)`,
+        ].join("\n"),
+      ),
+    )
+  },
+})
+
+const feedbackCommand = defineCommand({
+  args: {
+    ...sharedArgs,
+    chosen: {
+      description: "0-based index of the chosen candidate",
+      type: "string",
+    },
+    draftId: {
+      description: "Draft ID returned by `ghost draft`",
+      required: false,
+      type: "positional",
+    },
+    final: {
+      description: "Final edited text (or @file path) that was preferred/sent",
+      type: "string",
+    },
+    note: {
+      description: "Optional feedback note for rubric distillation",
+      type: "string",
+    },
+    ranking: {
+      description: "Comma-separated 0-based candidate indices from best to worst (e.g. 2,0,1)",
+      type: "string",
+    },
+    source: {
+      default: "agent",
+      description: "Feedback source: agent | interactive",
+      type: "string",
+    },
+    stdin: {
+      default: false,
+      description: "Read single or array JSON feedback payload from stdin",
+      type: "boolean",
+    },
+  },
+  meta: {
+    description: "Submit deferred candidate rankings or edits for a logged draft (agent-friendly)",
+    name: "feedback",
+  },
+  async run({ args }) {
+    const stateDir = resolveStateDir(args["state-dir"])
+
+    if (args.stdin) {
+      const raw = await readStdinIfPiped()
+      if (!raw) {
+        throw new Error("Expected JSON feedback payload on stdin when --stdin is set.")
+      }
+      const parsedRaw: unknown = JSON.parse(raw)
+      const items = Array.isArray(parsedRaw)
+        ? z.array(StdinFeedbackItemSchema).parse(parsedRaw)
+        : [StdinFeedbackItemSchema.parse(parsedRaw)]
+
+      const results = []
+      for (const item of items) {
+        results.push(await recordDraftFeedback(stateDir, item))
+      }
+      const totalDPO = results.reduce((sum, r) => sum + r.dpoPairsAdded, 0)
+      const totalGold = results.filter((r) => r.goldAdded).length
+      console.log(
+        formatOutput(
+          { results, totalDPO, totalGold },
+          args.json,
+          () =>
+            `Recorded ${results.length} feedback item(s): +${totalDPO} DPO pair(s), +${totalGold} gold example(s).`,
+        ),
+      )
+      return
+    }
+
+    if (!args.draftId) {
+      throw new Error(
+        "Provide a <draftId> (or use --stdin / `ghost feedback reconcile`), e.g. `ghost feedback dft_... --ranking 2,0,1`",
+      )
+    }
+
+    const rawSource = args.source
+    if (rawSource !== "agent" && rawSource !== "interactive") {
+      throw new Error(`Invalid --source "${rawSource}". Expected "agent" or "interactive".`)
+    }
+    const source: FeedbackSource = rawSource
+    const finalText = await resolveContextValue(args.final)
+    const chosenIndex = parseNonNegativeInt(args.chosen, "--chosen")
+    const ranking = parseRankingFlag(args.ranking)
+
+    if (chosenIndex === undefined && !ranking && !finalText) {
+      throw new Error("Provide at least one of --chosen, --ranking, or --final.")
+    }
+
+    const result = await recordDraftFeedback(stateDir, {
+      chosenIndex,
+      draftId: args.draftId,
+      finalText,
+      note: args.note,
+      ranking,
+      source,
+    })
+
+    console.log(
+      formatOutput(result, args.json, () =>
+        [
+          `Recorded feedback ${result.feedback.id} for ${result.feedback.draftId}`,
+          `  DPO pairs added: ${result.dpoPairsAdded}`,
+          `  Gold added: ${result.goldAdded ? "yes" : "no"}`,
+          ...(result.feedback.editRatio !== undefined
+            ? [
+                `  Edit distance: ${result.feedback.editDistance} chars (${(result.feedback.editRatio * 100).toFixed(1)}%)`,
+              ]
+            : []),
+        ].join("\n"),
+      ),
+    )
+  },
+})
+
+const rubricShowCommand = defineCommand({
+  args: { ...sharedArgs },
+  meta: {
+    description: "Display the current human-curated voice rubric",
+    name: "show",
+  },
+  async run({ args }) {
+    const stateDir = resolveStateDir(args["state-dir"])
+    const rubric = await readRubric(stateDir)
+    console.log(
+      formatOutput(
+        rubric,
+        args.json,
+        () =>
+          rubric.raw.trim() ||
+          `No rubric yet in ${stateDir}/rubric.md. Run \`ghost rubric distill\` after collecting edits.`,
+      ),
+    )
+  },
+})
+
+const rubricDistillCommand = defineCommand({
+  args: {
+    ...sharedArgs,
+    apply: {
+      default: false,
+      description: "Append proposed rules to rubric.md without interactive prompt",
+      type: "boolean",
+    },
+    judge: {
+      default: "auto",
+      description: "External frontier judge: auto | gemini-api | ant | openai",
+      type: "string",
+    },
+    model: {
+      description: "Override judge model name",
+      type: "string",
+    },
+  },
+  meta: {
+    description: "Distill recurring (AI draft -> human sent) edits into proposed rubric.md rules",
+    name: "distill",
+  },
+  async run({ args }) {
+    const stateDir = resolveStateDir(args["state-dir"])
+    const [dpoPairs, feedback, existingRubric] = await Promise.all([
+      readStoredDPOPairs(stateDir),
+      readFeedbackLogs(stateDir),
+      readRubric(stateDir),
+    ])
+
+    const notesByDraft = new Map<string, string>()
+    for (const fb of feedback) {
+      if (fb.note) {
+        notesByDraft.set(fb.draftId, fb.note)
+      }
+    }
+
+    type DistillInputPair = { draft: string; sent: string; note?: string }
+    const editPairs = dpoPairs.map((pair) => {
+      const note = pair.draftId ? notesByDraft.get(pair.draftId) : undefined
+      const item: DistillInputPair = {
+        draft: pair.rejected,
+        sent: pair.chosen,
+      }
+      if (note) {
+        item.note = note
+      }
+      return item
+    })
+
+    if (editPairs.length === 0) {
+      throw new Error(
+        `No edit or ranking pairs found in ${stateDir}/dpo-pairs.jsonl. Record feedback first with \`ghost feedback\` or \`ghost draft --pick\`.`,
+      )
+    }
+
+    const provider = parseJudgeProvider(args.judge) ?? "auto"
+    const { complete, provider: resolvedProvider } = createJudgeCompleter({
+      model: args.model,
+      provider,
+    })
+
+    const spin = isInteractive(args.json) ? clack.spinner() : undefined
+    spin?.start(
+      `Distilling rubric amendments from ${editPairs.length} edit pair(s) via ${resolvedProvider}...`,
+    )
+
+    try {
+      const proposed = await distillRubricFromFeedback({
+        complete,
+        existingRubric,
+        pairs: editPairs,
+      })
+      spin?.stop(`Proposed ${proposed.length} rubric amendment(s)`)
+
+      let applied = false
+      let addedCount = 0
+      if (proposed.length > 0) {
+        if (args.apply) {
+          const updated = await appendRubricRules(stateDir, proposed)
+          applied = true
+          addedCount = updated.added
+        } else if (isInteractive(args.json)) {
+          for (const rule of proposed) {
+            clack.log.info(`[${rule.severity.toUpperCase()}] ${rule.text} — ${rule.rationale}`)
+          }
+          const ok = await clack.confirm({
+            initialValue: true,
+            message: `Append these ${proposed.length} rule(s) to ${stateDir}/rubric.md?`,
+          })
+          if (!clack.isCancel(ok) && ok) {
+            const updated = await appendRubricRules(stateDir, proposed)
+            applied = true
+            addedCount = updated.added
+          }
+        }
+      }
+
+      console.log(
+        formatOutput(
+          { addedCount, applied, proposed, provider: resolvedProvider },
+          args.json,
+          () => {
+            if (proposed.length === 0) {
+              return "No new rubric rules proposed."
+            }
+            const lines = proposed.map(
+              (r) =>
+                `  [${r.severity.toUpperCase()}] ${r.text}${r.rationale ? ` (${r.rationale})` : ""}`,
+            )
+            lines.push(
+              applied
+                ? `Applied ${addedCount} new rule(s) to ${stateDir}/rubric.md.`
+                : "Preview only — re-run with --apply to append these rules to rubric.md.",
+            )
+            return lines.join("\n")
+          },
+        ),
+      )
+    } catch (error) {
+      spin?.stop("Rubric distillation failed")
+      throw error
+    }
+  },
+})
+
+const rubricCommand = defineCommand({
+  meta: {
+    description: "Inspect or distill your human-curated voice rubric (rubric.md)",
+    name: "rubric",
+  },
+  subCommands: {
+    distill: rubricDistillCommand,
+    show: rubricShowCommand,
+  },
+})
+
 const evalCommand = defineCommand({
   args: {
     ...sharedArgs,
@@ -671,11 +1201,26 @@ const evalCommand = defineCommand({
       required: false,
       type: "positional",
     },
+    gold: {
+      default: false,
+      description: "Evaluate on your human-approved gold.jsonl set instead of the 12% holdout",
+      type: "boolean",
+    },
+    judge: {
+      description:
+        "Run randomized blind A/B authorship eval via external judge: auto | gemini-api | ant | openai",
+      type: "string",
+    },
+    "judge-model": {
+      description: "Override external judge model name",
+      type: "string",
+    },
     limit: { description: "Max held-out examples to evaluate (default: 40)", type: "string" },
     model: { description: "Override tinker:// checkpoint path", type: "string" },
   },
   meta: {
-    description: "Evaluate a checkpoint on the held-out 12% split",
+    description:
+      "Evaluate a checkpoint with NLL, voice_gate, forensic stylometry, and optional blind judge",
     name: "eval",
   },
   async run({ args }) {
@@ -687,8 +1232,15 @@ const evalCommand = defineCommand({
 
     const corpusPath = args.corpus ?? join(stateDir, "imessage.jsonl")
     const client = createTinkerClient({ apiKey: requireTinkerAPIKey() })
+    const judgeProvider = parseJudgeProvider(args.judge)
+    const judgeCompleter = judgeProvider
+      ? createJudgeCompleter({ model: args["judge-model"], provider: judgeProvider })
+      : undefined
+
     const spin = isInteractive(args.json) ? clack.spinner() : undefined
-    spin?.start("Evaluating checkpoint on held-out split...")
+    spin?.start(
+      `Evaluating checkpoint on ${args.gold ? "gold set" : "held-out split"}${judgeCompleter ? ` (+ blind judge via ${judgeCompleter.provider})` : ""}...`,
+    )
 
     try {
       const tokenizer = await loadTokenizer({ cacheDir: join(stateDir, "cache") })
@@ -698,24 +1250,55 @@ const evalCommand = defineCommand({
         compareBase: args["compare-base"],
         corpusPath,
         holdoutSampleCap: parsePositiveInt(args.limit, "--limit"),
+        judgeComplete: judgeCompleter?.complete,
         modelPath: args.model,
+        stateDir,
         tokenizer,
+        useGold: args.gold,
       })
       spin?.stop("Evaluation complete")
 
       console.log(
         formatOutput(result, args.json, () => {
           const lines = [
-            `Eval (${result.metrics.sampleCount} held-out examples):`,
+            `Eval (${result.metrics.sampleCount} ${result.dataset} examples):`,
             `  Model: ${result.modelPath}`,
             `  NLL/token: ${result.metrics.meanNLL.toFixed(3)}`,
             `  voice_gate pass: ${(result.metrics.voiceGatePassRate * 100).toFixed(1)}%`,
-            `  Avg chars: ${result.metrics.avgChars} (real holdout: ${result.realStylometry.avgChars})`,
-            `  Multiline: ${(result.metrics.multilineRate * 100).toFixed(1)}% (real holdout: ${(result.realStylometry.multilineRate * 100).toFixed(1)}%)`,
+            `  Avg chars: ${result.metrics.avgChars} (real: ${result.realStylometry.avgChars})`,
+            `  Multiline: ${(result.metrics.multilineRate * 100).toFixed(1)}% (real: ${(result.realStylometry.multilineRate * 100).toFixed(1)}%)`,
           ]
           if (result.metrics.rerankerWinRate !== undefined) {
             lines.push(
               `  Reranker win rate vs real: ${(result.metrics.rerankerWinRate * 100).toFixed(1)}%`,
+            )
+          }
+          if (result.stylometryAuthorship.folds > 0) {
+            lines.push(
+              `  Forensic stylometry ROC-AUC: ${result.stylometryAuthorship.rocAUC.toFixed(3)} (acc ${(result.stylometryAuthorship.accuracy * 100).toFixed(1)}%, 0.50 = indistinguishable)`,
+            )
+            if (result.stylometryAuthorship.aiTells.length > 0) {
+              lines.push(
+                `    Top AI tells: ${result.stylometryAuthorship.aiTells
+                  .slice(0, 4)
+                  .map((t) => `${t.feature}(${t.weight.toFixed(2)})`)
+                  .join(", ")}`,
+              )
+            }
+            if (result.stylometryAuthorship.humanTells.length > 0) {
+              lines.push(
+                `    Top human tells: ${result.stylometryAuthorship.humanTells
+                  .slice(0, 4)
+                  .map((t) => `${t.feature}(+${t.weight.toFixed(2)})`)
+                  .join(", ")}`,
+              )
+            }
+          }
+          if (result.blindAuthorship) {
+            const b = result.blindAuthorship
+            lines.push(
+              `  Blind A/B authorship (${judgeCompleter?.provider ?? "judge"}): ${(b.distinguishability * 100).toFixed(1)}% distinguishability [95% CI ${(b.ci95[0] * 100).toFixed(1)}%–${(b.ci95[1] * 100).toFixed(1)}%] ${b.passedTarget ? "PASS (<=55%)" : "ABOVE TARGET (>55%)"}`,
+              `    Human spotted: ${b.correctHumanGuesses}/${b.evaluatedCount}, LoRA win/tie: ${(b.loraWinOrTieRate * 100).toFixed(1)}%, rubric violations/draft: ${b.avgAISevereViolations} severe, ${b.avgAIMildViolations} mild`,
             )
           }
           if (result.baseMetrics) {
@@ -777,8 +1360,19 @@ const statusCommand = defineCommand({
   },
   async run({ args }) {
     const stateDir = resolveStateDir(args["state-dir"])
-    const [active, runs] = await Promise.all([readActiveModel(stateDir), listRunStates(stateDir)])
-    const payload = { active, runs, stateDir }
+    const [active, runs, telemetry, rubric] = await Promise.all([
+      readActiveModel(stateDir),
+      listRunStates(stateDir),
+      summarizeFeedbackTelemetry(stateDir),
+      readRubric(stateDir),
+    ])
+    const payload = {
+      active,
+      rubric: { mild: rubric.mild.length, severe: rubric.severe.length },
+      runs,
+      stateDir,
+      telemetry,
+    }
 
     console.log(
       formatOutput(payload, args.json, () => {
@@ -791,6 +1385,14 @@ const statusCommand = defineCommand({
           )
         } else {
           lines.push("Active model: none")
+        }
+        lines.push(
+          `Closed loop: ${telemetry.draftsLogged} drafts logged, ${telemetry.feedbackCount} feedback (${telemetry.matchedSends} passive), ${telemetry.dpoPairsCount} real DPO pairs, ${telemetry.goldCount} gold, rubric ${rubric.severe.length} severe / ${rubric.mild.length} mild`,
+        )
+        if (telemetry.avgEditRatio !== null && telemetry.lowEditRate !== null) {
+          lines.push(
+            `  Live edit rate: avg ${(telemetry.avgEditRatio * 100).toFixed(1)}% edit distance, ${(telemetry.lowEditRate * 100).toFixed(1)}% sent with <15% edits`,
+          )
         }
         lines.push(`Runs (${runs.length}):`)
         for (const run of runs.slice(0, 10)) {
@@ -918,7 +1520,10 @@ export const mainCommand = defineCommand({
     draft: draftCommand,
     eject: ejectCommand,
     eval: evalCommand,
+    feedback: feedbackCommand,
     ingest: ingestCommand,
+    reconcile: feedbackReconcileCommand,
+    rubric: rubricCommand,
     status: statusCommand,
     train: trainCommand,
   },
