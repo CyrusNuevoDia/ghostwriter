@@ -1,41 +1,99 @@
 ---
 name: ghostwriter
-description: Train a personal messaging voice LoRA on a user's macOS iMessage history (or any canonical JSONL corpus) using Tinker's remote free or paid API, and draft replies with the `ghost` CLI.
+description: Draft messages and posts in the user's personal voice with the `ghost` CLI, submit deferred candidate rankings/edits for on-policy DPO, run forensic stylometry and blind A/B authorship evals, distill `rubric.md`, and train or update personal voice LoRAs on Tinker from iMessage, X posts, LinkedIn DMs, or LinkedIn posts. Use whenever the user asks to write/reply/post in their own voice, draft a text/DM/tweet/LinkedIn post via ghostwriter, log draft feedback, or train/eval their personal voice model.
 ---
 
-# ghostwriter
+# Ghostwriter (`ghost`)
 
-Use this workflow when a user wants to set up `ghostwriter` and train a personal messaging voice model on their Mac. Everything runs remotely on Tinker in TypeScript — no Python, PyTorch, or local GPU required.
+Operate the `ghost` CLI (`CyrusNuevoDia/ghostwriter`) to draft in the user's fine-tuned voice, close the feedback loop with deferred rankings and edits, and keep their personal voice LoRA improving over time.
 
-## Setup
+## Prerequisites
 
-1. Install the `ghost` CLI globally:
-   ```bash
-   bun add -g github:CyrusNuevoDia/ghostwriter
-   # or: npm install -g github:CyrusNuevoDia/ghostwriter
-   # or from a local clone: mise trust && mise install && bun install && bun link
-   ```
-2. Check that `TINKER_API_KEY` is set in the environment or a local `.env` file. Never write API keys to tracked files or `~/.config/ghostwriter/`.
-3. Export and scrub the user's 1:1 iMessages:
-   ```bash
-   ghost ingest imessage --json
-   ```
-   If macOS blocks access to `~/Library/Messages/chat.db`, instruct the user to grant Full Disk Access to their terminal in **System Settings > Privacy & Security > Full Disk Access**, or pass `--db <PATH>` to a copied `chat.db`.
+- Verify `ghost` is on `PATH` (`which ghost`). If missing, install with `bun add -g github:CyrusNuevoDia/ghostwriter`.
+- Require `TINKER_API_KEY` in the shell environment or a local `.env` file. Never write API keys into tracked files or `~/.config/ghostwriter/`.
+- Use `--state-dir <DIR>` (or `GHOSTWRITER_CONFIG_DIR`) whenever the user maintains separate voices per platform (for example `~/.config/ghostwriter-x` for X posts and `~/.config/ghostwriter-linkedin` for LinkedIn).
 
-## Training and drafting
+## Core drafting workflow (non-interactive agents)
 
-1. Train on Tinker's free tier (or `--tier paid`):
+Never invoke `--pick` from a non-interactive agent session — `--pick` opens a TTY prompt. Instead, always use `--json` + deferred `ghost feedback`:
+
+1. **Generate candidates and capture `draftId`:**
    ```bash
-   ghost train ~/.config/ghostwriter/imessage.jsonl --tier free --max-examples 450
+   # Reply to a message or DM
+   ghost draft --n 3 --json --context "<INCOMING_MESSAGE>" "<ROUGH_INTENT>"
+
+   # Standalone X or LinkedIn post (no --context)
+   ghost draft --n 3 --json --state-dir ~/.config/ghostwriter-x "<ROUGH_IDEA>"
    ```
-   If interrupted during a free-tier rate-limit pause, resume with `ghost train --resume latest`.
-2. Test live drafts by passing incoming context and a rough intent:
+   The JSON response includes `draftId`, `winner`, and `candidates: [{ index, text, hash, voiceGateOk, violations, winRate? }]` where `index` is 0-based.
+
+2. **Supply intent, never fabricate facts or opinions:**
+   Always pass the user's concrete facts, plans, or thesis in `<ROUGH_INTENT>`. Do not let the LoRA invent schedules, links, or stances the user did not state.
+
+3. **Pass rankings and final edits back later:**
+   Once the user picks a candidate, ranks options, or edits the draft before sending, log it back using the `draftId`:
    ```bash
-   ghost draft --context "hey are you free tonight?" "busy til 830, down for drinks after" --compare
-   echo "running 15 mins late sorry!" | ghost draft "no rush, grabbing a coffee nearby" --all
+   # Full ranking (best to worst, 0-based) + final edited text + optional critique note
+   ghost feedback <DRAFT_ID> --ranking 2,0,1 --final "<FINAL_SENT_TEXT>" --note "<WHAT_CHANGED>" --json
+
+   # Or single chosen index
+   ghost feedback <DRAFT_ID> --chosen 1 --json
+
+   # Or batch JSON via stdin
+   echo '[{"draftId":"<DRAFT_ID>","ranking":[2,0,1],"finalText":"...","note":"..."}]' | ghost feedback --stdin --json
    ```
-3. Confirm active model and zero leaked checkpoints:
-   ```bash
-   ghost status
-   ghost cleanup --dry-run
-   ```
+   This appends real on-policy DPO pairs to `dpo-pairs.jsonl` (merged at 2x weight during Stage 4 of `ghost train`) and saves human-edited finals to `gold.jsonl`.
+
+## Ingesting, reconciling, and preventing self-contamination
+
+Every `ghost ingest *` command automatically runs passive draft-to-sent reconciliation and quarantines unedited AI sends so the SFT corpus never self-contaminates:
+
+```bash
+# macOS iMessage (requires Full Disk Access for ~/Library/Messages/chat.db)
+ghost ingest imessage
+
+# X posts, LinkedIn DMs, or LinkedIn posts via @usesocial/cli (https://www.usesocial.dev/llms.txt)
+ghost ingest x-posts --state-dir ~/.config/ghostwriter-x
+ghost ingest linkedin-dms --state-dir ~/.config/ghostwriter-linkedin
+ghost ingest linkedin-posts --state-dir ~/.config/ghostwriter-linkedin-posts
+
+# Run passive reconciliation standalone against an existing JSONL corpus
+ghost reconcile ~/.config/ghostwriter/imessage.jsonl --json
+```
+
+Do not pass `--no-quarantine` unless the user explicitly asks to include unedited AI sends.
+
+## Evaluating, distilling `rubric.md`, and retraining
+
+- **Check closed-loop telemetry and active checkpoints:**
+  ```bash
+  ghost status --json
+  ```
+- **Evaluate with forensic stylometry + external blind A/B judge:**
+  ```bash
+  # Local NLL + voice_gate + forensic stylometry ROC-AUC (0.50 = indistinguishable)
+  ghost eval ~/.config/ghostwriter/imessage.jsonl --json
+
+  # Add randomized blind A/B authorship test via external frontier judge (auto | gemini-api | ant | openai)
+  ghost eval ~/.config/ghostwriter/imessage.jsonl --judge auto --limit 20 --json
+
+  # Evaluate against human-approved gold.jsonl instead of the 12% holdout
+  ghost eval ~/.config/ghostwriter/imessage.jsonl --gold --judge auto --json
+  ```
+  Targets: blind authorship distinguishability `<= 55%` (near coin-flip), stylometry ROC-AUC near `0.50`, and live send-time edit rate `>= 70%` of drafts sent with `< 15%` edit distance.
+
+- **Distill recurring edits into `rubric.md`:**
+  ```bash
+  ghost rubric show
+  ghost rubric distill --judge auto --json
+  ```
+  Always show proposed severe/mild rules to the user first. Only re-run with `--apply` after the user explicitly approves the amendments.
+
+- **Retrain and promote:**
+  ```bash
+  ghost train ~/.config/ghostwriter/imessage.jsonl --tier free --max-examples 450
+  # Resume after any free-tier pause:
+  ghost train --resume latest
+  # Verify no stale Tinker checkpoints remain:
+  ghost cleanup --dry-run
+  ```

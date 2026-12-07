@@ -114,19 +114,24 @@ All commands store state in `~/.config/ghostwriter/` (override with `GHOSTWRITER
 
 | Command | What it does |
 | --- | --- |
-| `ghost draft [--context <text\|@file>] <intent>` | Rewrite `<intent>` in your voice (also reads context from stdin; `--fast`, `--all`, `--compare`, `--temperature`) |
-| `ghost ingest imessage` | Export and scrub `~/Library/Messages/chat.db` (`--db`, `--out`, `--since`, `--limit`, `--include-groups`, `--no-scrub`) |
-| `ghost ingest x-posts` | Export and scrub X posts from the [`@usesocial/cli`](https://www.usesocial.dev/llms.txt) local mirror (`--account`, `--db`, `--out`, `--since`, `--limit`, `--include-replies`, `--no-scrub`) |
-| `ghost ingest linkedin-dms` | Export and scrub 1:1 LinkedIn DMs from the [`@usesocial/cli`](https://www.usesocial.dev/llms.txt) local mirror (`--account`, `--db`, `--out`, `--since`, `--limit`, `--include-groups`, `--no-scrub`) |
-| `ghost ingest linkedin-posts` | Export and scrub LinkedIn posts from the [`@usesocial/cli`](https://www.usesocial.dev/llms.txt) local mirror (`--account`, `--db`, `--out`, `--since`, `--limit`, `--no-scrub`) |
-| `ghost train <corpus.jsonl>` | Run remote training (`--tier free\|paid`, `--recipe full\|fast`, `--context <file.md>`, `--resume <run-id\|latest>`, `--max-examples <N>`) |
-| `ghost eval <corpus.jsonl>` | Evaluate the active or `--model <tinker://...>` checkpoint on the held-out 12% (`--compare-base`, `--limit`) |
+| `ghost draft [--context <text\|@file>] <intent>` | Rewrite `<intent>` in your voice (`--n <N>`, `--fast`, `--all`, `--pick`, `--compare`, `--temperature`, `--no-log`; always returns `draftId` in `--json` for deferred ranking) |
+| `ghost feedback <draftId>` | Submit deferred rankings or edits for a logged draft (`--ranking 2,0,1`, `--chosen <idx>`, `--final <text\|@file>`, `--note <text>`, or `--stdin` JSON) — feeds real DPO pairs and `gold.jsonl` |
+| `ghost reconcile [corpus.jsonl]` | Passively match logged drafts against sent messages to measure live edit distance, harvest real DPO pairs, and quarantine unedited AI sends |
+| `ghost rubric show\|distill` | Inspect `~/.config/ghostwriter/rubric.md` or distill recurring `(AI draft -> human sent)` edits into proposed severe/mild rules (`--judge`, `--apply`) |
+| `ghost ingest imessage` | Export and scrub `~/Library/Messages/chat.db` with automatic passive reconciliation and AI-contamination quarantine (`--db`, `--out`, `--since`, `--limit`, `--include-groups`, `--no-quarantine`, `--no-scrub`) |
+| `ghost ingest x-posts` | Export and scrub X posts from the [`@usesocial/cli`](https://www.usesocial.dev/llms.txt) local mirror (`--account`, `--db`, `--out`, `--since`, `--limit`, `--include-replies`, `--no-quarantine`, `--no-scrub`) |
+| `ghost ingest linkedin-dms` | Export and scrub 1:1 LinkedIn DMs from the [`@usesocial/cli`](https://www.usesocial.dev/llms.txt) local mirror (`--account`, `--db`, `--out`, `--since`, `--limit`, `--include-groups`, `--no-quarantine`, `--no-scrub`) |
+| `ghost ingest linkedin-posts` | Export and scrub LinkedIn posts from the [`@usesocial/cli`](https://www.usesocial.dev/llms.txt) local mirror (`--account`, `--db`, `--out`, `--since`, `--limit`, `--no-quarantine`, `--no-scrub`) |
+| `ghost train <corpus.jsonl>` | Run remote training, merging real feedback DPO pairs into Stage 4 and gating on NLL, `voice_gate`, and stylometry AUC (`--tier free\|paid`, `--recipe full\|fast`, `--context <file.md>`, `--resume <run-id\|latest>`, `--max-examples <N>`) |
+| `ghost eval <corpus.jsonl>` | Evaluate on the held-out 12% or `--gold` with NLL, `voice_gate`, forensic stylometry ROC-AUC, and optional blind frontier judge (`--judge auto\|gemini-api\|ant\|openai`, `--compare-base`, `--limit`) |
 | `ghost check "<text>"` | Run your corpus-calibrated `voice_gate` on any draft |
-| `ghost status` | Show active promoted checkpoints, stylometry profile, and run history |
+| `ghost status` | Show active promoted checkpoints, stylometry profile, closed-loop feedback telemetry, and run history |
 | `ghost cleanup` | Delete non-promoted Tinker checkpoints across recorded runs (`--dry-run`, `--all`) |
 | `ghost eject` | Export a PEFT LoRA adapter (1-day TTL) and print signed download URLs |
 
 ## Development
+
+- Using `ghost` from an AI coding agent? Drop [`SKILL.md`](./SKILL.md) into your skills directory (e.g. `~/.agents/skills/ghostwriter/SKILL.md`) for the non-interactive `draft` → `feedback` → `eval` workflow.
 
 ```bash
 just check    # oxfmt --check, oxlint, tsc --noEmit, bun test

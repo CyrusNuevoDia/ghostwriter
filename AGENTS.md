@@ -14,6 +14,15 @@ If a user hands you this repository and asks you to set it up, follow these step
 4. Run `ghost train ~/.config/ghostwriter/imessage.jsonl --tier free --max-examples 450` (or `--tier paid` if the user prefers the paid tier). If a free-tier rate-limit pause interrupts the run, resume from the last completed stage with `ghost train --resume latest`.
 5. Verify the promoted model with `ghost draft --context "<INCOMING_MESSAGE>" "<ROUGH_INTENT>" --compare` and confirm zero leaked checkpoints with `ghost cleanup --dry-run`.
 
+## Non-interactive agent workflow
+
+When drafting on behalf of a user, always keep the loop non-interactive and pass rankings or edits back so future training runs compound:
+
+1. Generate ranked candidates in JSON: `ghost draft --n 3 --json --context "<INCOMING_MESSAGE>" "<ROUGH_INTENT>"` (omit `--context` for standalone posts). Read `draftId` and `candidates[].index` (0-based).
+2. Present the candidates (or top pick) to the user and capture their choice, ordering, or final edited message.
+3. Submit deferred feedback with `ghost feedback <DRAFT_ID> --ranking 2,0,1 --final "<FINAL_SENT_TEXT>" --note "<REASON>" --json` (or pipe an array of `{ draftId, chosenIndex?, ranking?, finalText?, note? }` to `ghost feedback --stdin --json`).
+4. Run `ghost eval --judge auto` to check both local forensic stylometry ROC-AUC and blind A/B authorship distinguishability against an external frontier model, and `ghost rubric distill` to propose `rubric.md` amendments for user approval (never pass `--apply` without explicit user sign-off).
+
 ## Architecture
 
 - **Canonical JSONL (`src/corpus.ts`):** Every stage after `ingest` reads `{ messages: [{ role: "them" | "me", text }], intent?, reply, id?, timestamp?, context? }`. Standalone posts (such as X or LinkedIn posts) use `messages: []`. Do not add platform-specific fields such as `conversation_id` or phone handles to this schema.
@@ -28,6 +37,8 @@ If a user hands you this repository and asks you to set it up, follow these step
   - Scoring without gradients uses `POST forward` or `asample` with `prompt_logprobs: true`. Do not pass `forward_only` to `forward_backward`.
   - Base `Inkling-2-Mini` emits a thinking block even at `reasoning_effort: 0`; sample the base model with `max_tokens >= 640`.
 - **LN-DPO without PyTorch (`src/dpo.ts`):** Computes exact per-token weights `w_t = -dL/dlogp_t` (positive for chosen tokens, negative for rejected tokens) and sends them to Tinker's `cross_entropy` `forward_backward`.
+- **Closed-loop feedback & contamination guard (`src/feedback.ts`):** Every `ghost draft` logs candidates and a `draftId` to `drafts.jsonl`. Non-interactive agents pass rankings/edits back later via `ghost feedback <draftId> --ranking 2,0,1 --final "..." --json` (or `--stdin` JSON), while `ghost ingest` and `ghost reconcile` passively match logged drafts against sent messages, harvest real `(ai_draft -> human_sent)` DPO pairs (`dpo-pairs.jsonl`) + `gold.jsonl`, and quarantine unedited AI sends from SFT. Stage 4 (`v3_dpo`) merges real feedback DPO pairs at 2x weight.
+- **Forensic stylometry & external blind judge (`src/stylometry-classifier.ts`, `src/judge.ts`):** `ghost eval` runs a local L2-regularized logistic regression classifier (n-grams + stylometric features, stratified CV) to report ROC-AUC and top AI/human tells on every run, and `--judge auto|gemini-api|ant|openai` runs a randomized blind A/B authorship test with 95% bootstrap CI against `rubric.md`. `ghost rubric distill` proposes new severe/mild rubric rules from recurring edits without overwriting `rubric.md` unapproved.
 - **State and checkpoints (`src/state.ts`, `src/pipeline.ts`):** All local state lives in `~/.config/ghostwriter/` (overridable with `GHOSTWRITER_CONFIG_DIR` or `--state-dir`). Every intermediate save sets a 7-day TTL (1 day for `save_weights_external`). Promotion sets `TTL = null` (Tinker rejects `0` with HTTP `400`), prunes all other checkpoints in the run, and deletes previously active checkpoints.
 
 ## Verification
