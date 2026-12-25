@@ -1,6 +1,7 @@
 node_modules/
 dist/
 .state/
+corpora/
 .env
 .env.*
 !.env.example

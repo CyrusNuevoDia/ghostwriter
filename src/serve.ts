@@ -71,13 +71,19 @@ export const draftReply = async (input: {
 
   const rawDrafts: Array<string> = []
   if (useTournament || numSamples > 1) {
-    const samples = await client.chat({
-      maxTokens: 240,
-      messages: promptMessages,
-      model: active.writerPath,
-      n: numSamples,
-      temperature: Math.max(temperature, 0.78),
-    })
+    // Tinker's OpenAI-compatible chat/completions rejects n > 1, so fan out parallel n=1 calls.
+    const sampledGroups = await Promise.all(
+      Array.from({ length: numSamples }, () =>
+        client.chat({
+          maxTokens: 240,
+          messages: promptMessages,
+          model: active.writerPath,
+          n: 1,
+          temperature: Math.max(temperature, 0.78),
+        }),
+      ),
+    )
+    const samples = sampledGroups.flat()
     rawDrafts.push(...samples.map((s) => s.trim()).filter((s) => s.length > 0))
   } else {
     // Single-shot + up to 2 voice_gate retries if the first sample trips the gate.
